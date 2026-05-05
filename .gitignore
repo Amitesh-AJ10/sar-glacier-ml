@@ -1,3 +1,18 @@
+# Virtual Environment
 venv/
+.env
+
+# Python Bytecode
 __pycache__/
+*.py[cod]
+*$py.class
+
+# Project Data & Artifacts
+data/
+results.png
+*.tif
+*.png
+
+# System Files
 .DS_Store
+Thumbs.db
