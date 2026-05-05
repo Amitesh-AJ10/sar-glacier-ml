@@ -1,0 +1,11 @@
+pystac-client
+stackstac
+rasterio
+torch
+torchvision
+fastapi
+uvicorn
+matplotlib
+scikit-image
+numpy
+
