@@ -1,0 +1,601 @@
+<!DOCTYPE html>
+<!--
+  index.html — SAR Glacier Change Detection Web Map
+  ==================================================
+  This is a minimal Leaflet.js web map that lets a user visualise
+  glacier change detection results over the Gangotri region.
+
+  How it works:
+    1. A Leaflet map is centred on the Gangotri glacier (Himalayas).
+    2. The user selects a model (Otsu, ResNet-18, or MobileNetV3) and
+       clicks "Run Change Detection".
+    3. The page POSTs to the FastAPI backend at /detect.
+    4. The backend returns a Base64-encoded RGBA PNG change mask.
+    5. Leaflet overlays that image on the map at the glacier's bounding box.
+    6. A stats panel shows the percentage of changed area.
+
+  Dependencies (loaded from CDN — no build step required):
+    - Leaflet 1.9.4  (map rendering + image overlays)
+    - Google Fonts   (Inter — cleaner typography)
+
+  Start the backend first:
+    uvicorn src.app:app --reload --host 0.0.0.0 --port 8000
+
+  Then open:  http://localhost:8000
+-->
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SAR Glacier Change Detection — Gangotri</title>
+  <meta name="description" content="Visualise SAR-based glacier melt detection over the Gangotri region of the Himalayas using Otsu, ResNet-18, and MobileNetV3 models." />
+
+  <!-- Leaflet CSS -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <!-- Google Font -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&display=swap" rel="stylesheet" />
+
+  <style>
+    /* ------------------------------------------------------------------ */
+    /* BASE RESET & FONT                                                   */
+    /* ------------------------------------------------------------------ */
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: 'Inter', sans-serif;
+      background: #0d1117;
+      color: #e6edf3;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* HEADER                                                              */
+    /* ------------------------------------------------------------------ */
+    header {
+      background: linear-gradient(135deg, #161b22, #21262d);
+      border-bottom: 1px solid #30363d;
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-shrink: 0;
+    }
+
+    .header-icon {
+      font-size: 26px;
+    }
+
+    .header-text h1 {
+      font-size: 16px;
+      font-weight: 700;
+      color: #58a6ff;
+      letter-spacing: 0.3px;
+    }
+
+    .header-text p {
+      font-size: 11px;
+      color: #8b949e;
+      margin-top: 2px;
+    }
+
+    /* ------------------------------------------------------------------ */
+    /* MAIN LAYOUT: SIDEBAR + MAP                                          */
+    /* ------------------------------------------------------------------ */
+    .main {
+      display: flex;
+      flex: 1;
+      overflow: hidden;
+    }
+
+    /* ---- SIDEBAR ---- */
+    .sidebar {
+      width: 300px;
+      flex-shrink: 0;
+      background: #161b22;
+      border-right: 1px solid #30363d;
+      overflow-y: auto;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .card {
+      background: #21262d;
+      border: 1px solid #30363d;
+      border-radius: 8px;
+      padding: 14px;
+    }
+
+    .card h2 {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.8px;
+      color: #8b949e;
+      margin-bottom: 10px;
+    }
+
+    /* ---- REGION INFO ---- */
+    .region-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: #0d419d22;
+      border: 1px solid #1f6feb;
+      border-radius: 20px;
+      padding: 4px 10px;
+      font-size: 12px;
+      color: #58a6ff;
+      margin-bottom: 8px;
+    }
+
+    .region-detail {
+      font-size: 11px;
+      color: #8b949e;
+      line-height: 1.6;
+    }
+
+    .region-detail span {
+      color: #c9d1d9;
+    }
+
+    /* ---- MODEL SELECTOR ---- */
+    .model-options {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .model-option {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 10px;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: border-color 0.2s, background 0.2s;
+    }
+
+    .model-option:hover {
+      border-color: #58a6ff;
+      background: #1f2937;
+    }
+
+    .model-option input[type="radio"] {
+      margin-top: 2px;
+      accent-color: #58a6ff;
+    }
+
+    .model-option.selected {
+      border-color: #58a6ff;
+      background: #0d2040;
+    }
+
+    .model-label {
+      flex: 1;
+    }
+
+    .model-name {
+      font-size: 13px;
+      font-weight: 600;
+      color: #e6edf3;
+    }
+
+    .model-desc {
+      font-size: 11px;
+      color: #8b949e;
+      margin-top: 2px;
+      line-height: 1.5;
+    }
+
+    .model-badge {
+      font-size: 10px;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-weight: 600;
+      white-space: nowrap;
+    }
+
+    .badge-classical { background: #2d4a1e; color: #56d364; }
+    .badge-deep      { background: #2d3c6a; color: #79c0ff; }
+    .badge-light     { background: #5a2d0c; color: #ffa657; }
+
+    /* ---- RUN BUTTON ---- */
+    #run-btn {
+      width: 100%;
+      padding: 12px;
+      background: linear-gradient(135deg, #1f6feb, #388bfd);
+      border: none;
+      border-radius: 8px;
+      color: white;
+      font-size: 14px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: opacity 0.2s, transform 0.1s;
+      letter-spacing: 0.3px;
+    }
+
+    #run-btn:hover:not(:disabled) {
+      opacity: 0.9;
+      transform: translateY(-1px);
+    }
+
+    #run-btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    /* ---- STATUS & RESULTS ---- */
+    #status-box {
+      font-size: 12px;
+      color: #8b949e;
+      min-height: 20px;
+      text-align: center;
+    }
+
+    .spinner {
+      display: inline-block;
+      width: 12px; height: 12px;
+      border: 2px solid #30363d;
+      border-top-color: #58a6ff;
+      border-radius: 50%;
+      animation: spin 0.7s linear infinite;
+      vertical-align: middle;
+      margin-right: 6px;
+    }
+
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+
+    .stat-item {
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 10px;
+      text-align: center;
+    }
+
+    .stat-value {
+      font-size: 22px;
+      font-weight: 700;
+      color: #58a6ff;
+    }
+
+    .stat-label {
+      font-size: 10px;
+      color: #8b949e;
+      margin-top: 2px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+    }
+
+    /* ---- LEGEND ---- */
+    .legend-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      color: #8b949e;
+      margin-bottom: 6px;
+    }
+
+    .legend-swatch {
+      width: 14px; height: 14px;
+      border-radius: 2px;
+      flex-shrink: 0;
+    }
+
+    /* ---- RESULTS PANEL (evaluation image) ---- */
+    #results-img {
+      width: 100%;
+      border-radius: 6px;
+      border: 1px solid #30363d;
+      margin-top: 8px;
+      display: none;
+    }
+
+    /* ---- MAP ---- */
+    #map {
+      flex: 1;
+    }
+
+    /* Custom Leaflet attribution colour */
+    .leaflet-control-attribution {
+      background: #21262d !important;
+      color: #8b949e !important;
+    }
+
+    .leaflet-control-attribution a { color: #58a6ff !important; }
+  </style>
+</head>
+
+<body>
+
+<!-- ======================================================================
+     HEADER
+     ====================================================================== -->
+<header>
+  <div class="header-icon">🏔️</div>
+  <div class="header-text">
+    <h1>SAR Glacier Change Detection</h1>
+    <p>Gangotri Glacier, Himalayas &nbsp;·&nbsp; Sentinel-1 RTC &nbsp;·&nbsp; VV Polarisation</p>
+  </div>
+</header>
+
+<!-- ======================================================================
+     MAIN LAYOUT
+     ====================================================================== -->
+<div class="main">
+
+  <!-- ============================== SIDEBAR ============================== -->
+  <aside class="sidebar">
+
+    <!-- Region Info -->
+    <div class="card">
+      <h2>Area of Interest</h2>
+      <div class="region-pill">📍 Gangotri Glacier</div>
+      <div class="region-detail">
+        <div><span>Region:</span> Uttarakhand, India (Himalayan range)</div>
+        <div><span>Before:</span> January 2023 (winter — maximum ice)</div>
+        <div><span>After:</span> July 2023 (summer — peak melt season)</div>
+        <div><span>Band:</span> VV Polarisation · Sentinel-1 RTC</div>
+        <div><span>BBox:</span> 78.9°E–79.1°E, 30.8°N–31.0°N</div>
+      </div>
+    </div>
+
+    <!-- Model Selector -->
+    <div class="card">
+      <h2>Detection Model</h2>
+      <div class="model-options" id="model-options">
+
+        <label class="model-option selected" data-value="otsu">
+          <input type="radio" name="model" value="otsu" checked />
+          <div class="model-label">
+            <div class="model-name">
+              Otsu Thresholding
+              <span class="model-badge badge-classical">Classical</span>
+            </div>
+            <div class="model-desc">
+              Absolute difference → Gaussian blur → automatic threshold.
+              Fast and interpretable.
+            </div>
+          </div>
+        </label>
+
+        <label class="model-option" data-value="resnet">
+          <input type="radio" name="model" value="resnet" />
+          <div class="model-label">
+            <div class="model-name">
+              ResNet-18
+              <span class="model-badge badge-deep">Deep Learning</span>
+            </div>
+            <div class="model-desc">
+              Pre-trained CNN encoder + cosine distance between feature maps.
+              Captures semantic texture change.
+            </div>
+          </div>
+        </label>
+
+        <label class="model-option" data-value="mobilenet">
+          <input type="radio" name="model" value="mobilenet" />
+          <div class="model-label">
+            <div class="model-name">
+              MobileNetV3
+              <span class="model-badge badge-light">Lightweight</span>
+            </div>
+            <div class="model-desc">
+              Efficient deep encoder (~5× lighter than ResNet-18). Good
+              accuracy–speed trade-off.
+            </div>
+          </div>
+        </label>
+
+      </div>
+    </div>
+
+    <!-- Run Button -->
+    <button id="run-btn" onclick="runDetection()">
+      🔍 Run Change Detection
+    </button>
+
+    <!-- Status -->
+    <div id="status-box">Select a model and click Run.</div>
+
+    <!-- Stats (hidden until results arrive) -->
+    <div class="card" id="stats-card" style="display:none;">
+      <h2>Results</h2>
+      <div class="stats-grid">
+        <div class="stat-item">
+          <div class="stat-value" id="stat-changed">—</div>
+          <div class="stat-label">Area Changed %</div>
+        </div>
+        <div class="stat-item">
+          <div class="stat-value" id="stat-model">—</div>
+          <div class="stat-label">Model</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Legend -->
+    <div class="card" id="legend-card" style="display:none;">
+      <h2>Map Legend</h2>
+      <div class="legend-row">
+        <div class="legend-swatch" style="background:rgba(255,50,50,0.7);"></div>
+        Changed area (glacial retreat / melt)
+      </div>
+      <div class="legend-row">
+        <div class="legend-swatch" style="background:#22262d; border: 1px solid #444;"></div>
+        Unchanged / stable glacier surface
+      </div>
+      <div class="legend-row">
+        <div class="legend-swatch" style="background:linear-gradient(to right,#000,#ff3300);"></div>
+        Deep model: change intensity (0 → 1)
+      </div>
+    </div>
+
+    <!-- Evaluation image (if results.png exists) -->
+    <div class="card">
+      <h2>Multi-Model Comparison</h2>
+      <div style="font-size:11px; color:#8b949e; margin-bottom:6px;">
+        Run <code style="color:#ffa657;">python src/evaluate.py</code> to generate this.
+      </div>
+      <button
+        onclick="loadResultsImage()"
+        style="font-size:11px; padding:6px 10px; background:#21262d; border:1px solid #30363d;
+               border-radius:5px; color:#8b949e; cursor:pointer; width:100%;">
+        Load results.png
+      </button>
+      <img id="results-img" alt="Multi-model evaluation comparison" />
+    </div>
+
+  </aside>
+
+  <!-- ============================== MAP ============================== -->
+  <div id="map"></div>
+
+</div><!-- /.main -->
+
+<!-- ======================================================================
+     SCRIPTS
+     ====================================================================== -->
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+  /* -----------------------------------------------------------------------
+     MAP INITIALISATION
+     We use OpenStreetMap tiles as the base layer.  The glacier region is
+     centred at approximately [30.9, 79.0] (lat, lon).
+     ----------------------------------------------------------------------- */
+  const GLACIER_CENTER = [30.9, 79.0];
+  const GLACIER_ZOOM   = 11;
+
+  // Bounding box [south, west, north, east] for Leaflet's imageBounds.
+  // Must match the BBOX constant in data_loader.py and app.py.
+  const BBOX_LEAFLET = [[30.8, 78.9], [31.0, 79.1]];
+
+  const map = L.map("map", { zoomControl: true }).setView(GLACIER_CENTER, GLACIER_ZOOM);
+
+  // Base tile layer — dark OSM style for contrast with the red change mask.
+  L.tileLayer("https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png", {
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> · CartoDB',
+    subdomains: "abcd",
+    maxZoom: 19,
+  }).addTo(map);
+
+  // Draw the AOI bounding box as a dashed rectangle so the user can see
+  // the exact area we are analysing.
+  L.rectangle(BBOX_LEAFLET, {
+    color: "#388bfd",
+    weight: 1.5,
+    dashArray: "6 4",
+    fillOpacity: 0,
+  }).addTo(map).bindTooltip("Gangotri glacier — Analysis AOI", { sticky: true });
+
+  // This variable will hold the current overlay layer.
+  // We remove it before adding the new result so overlays don't stack.
+  let overlayLayer = null;
+
+  /* -----------------------------------------------------------------------
+     MODEL SELECTION HIGHLIGHT
+     Adds a visual highlight to whichever radio option is currently selected.
+     ----------------------------------------------------------------------- */
+  document.querySelectorAll(".model-option").forEach(opt => {
+    opt.addEventListener("click", () => {
+      document.querySelectorAll(".model-option").forEach(o => o.classList.remove("selected"));
+      opt.classList.add("selected");
+    });
+  });
+
+  /* -----------------------------------------------------------------------
+     runDetection()
+     Called when the user clicks "Run Change Detection".
+     1. Posts to /detect with the selected tile and model.
+     2. Decodes the returned Base64 PNG.
+     3. Overlays it on the Leaflet map using imageOverlay.
+     ----------------------------------------------------------------------- */
+  async function runDetection() {
+    const model = document.querySelector("input[name='model']:checked").value;
+    const btn   = document.getElementById("run-btn");
+    const statusBox = document.getElementById("status-box");
+
+    // Disable the button and show a loading spinner while waiting.
+    btn.disabled = true;
+    statusBox.innerHTML = '<span class="spinner"></span> Running detection…';
+
+    // Remove any previous overlay from the map.
+    if (overlayLayer) {
+      map.removeLayer(overlayLayer);
+      overlayLayer = null;
+    }
+
+    try {
+      // POST to the FastAPI backend.
+      const resp = await fetch("http://localhost:8000/detect", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ tile: "gangotri", model: model }),
+      });
+
+      if (!resp.ok) {
+        const err = await resp.json();
+        throw new Error(err.detail || "Unknown server error");
+      }
+
+      const data = await resp.json();
+
+      // Add the Base64 PNG as a Leaflet imageOverlay positioned over the glacier BBox.
+      overlayLayer = L.imageOverlay(data.image, BBOX_LEAFLET, {
+        opacity: 0.75,
+        interactive: false,    // don't capture mouse events
+      }).addTo(map);
+
+      // Update the status and stats panel.
+      statusBox.innerHTML = `✓ Detection complete using <strong>${data.model}</strong>.`;
+      document.getElementById("stats-card").style.display = "block";
+      document.getElementById("legend-card").style.display = "block";
+      document.getElementById("stat-changed").textContent = data.changed_pct + "%";
+      document.getElementById("stat-model").textContent   = data.model;
+
+    } catch (err) {
+      // Show a user-friendly error message.
+      statusBox.innerHTML = `⚠ Error: ${err.message}`;
+      console.error("[SAR UI] Detection error:", err);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  /* -----------------------------------------------------------------------
+     loadResultsImage()
+     Fetches the multi-model evaluation comparison PNG from /results and
+     displays it inside the sidebar card.
+     ----------------------------------------------------------------------- */
+  async function loadResultsImage() {
+    const img = document.getElementById("results-img");
+    try {
+      const resp = await fetch("http://localhost:8000/results");
+      if (!resp.ok) {
+        const err = await resp.json();
+        alert(err.hint || "results.png not found. Run evaluate.py first.");
+        return;
+      }
+      const data = await resp.json();
+      img.src = data.image;
+      img.style.display = "block";
+    } catch (e) {
+      alert("Could not connect to the backend. Make sure uvicorn is running.");
+    }
+  }
+</script>
+
+</body>
+</html>
