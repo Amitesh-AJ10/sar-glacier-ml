@@ -9,10 +9,14 @@ __pycache__/
 
 # Project Data & Artifacts
 data/
-results.png
+results/
 *.tif
 *.png
 
 # System Files
 .DS_Store
 Thumbs.db
+
+# Machine Learning
+checkpoints/
+logs/

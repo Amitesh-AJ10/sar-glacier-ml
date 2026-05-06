@@ -1,34 +1,29 @@
 """
 models.py
 =========
-Phase 2 of the SAR Glacier Change Detection Pipeline.
+Change-detection models for the SAR Glacier Melt pipeline.
 
-Implements three change-detection strategies so we can compare them:
+Contains four detector classes, ordered from baseline to advanced:
 
-  1. OtsuDetector       — Classical baseline using image differencing
-                          + Gaussian blur (speckle reduction) + Otsu threshold.
+  1. OtsuDetector       — Classical baseline: pixel differencing + Gaussian blur
+                          + Otsu threshold.  No ML required.
 
-  2. ResNetDetector     — Unsupervised deep learning using a pre-trained
-                          ResNet-18 encoder.  Extracts feature maps for
-                          the "before" and "after" images and computes the
-                          cosine distance between them as a change map.
+  2. ResNetDetector     — Unsupervised deep features from pre-trained ResNet-18.
+                          Cosine distance between "before" and "after" feature maps.
 
-  3. MobileNetDetector  — Same unsupervised approach but using MobileNetV3-Small,
-                          a much lighter-weight model designed for efficiency.
-                          Good for comparing accuracy vs. speed trade-offs.
+  3. MobileNetDetector  — Same approach, lighter MobileNetV3-Small backbone.
 
-All models are *unsupervised* — no labelled ground truth is needed because:
-  - We do not have reference glacier outlines for this exact tile.
-  - Change detection can be framed as "where do two signals disagree?"
-  - The deep models leverage features learned on ImageNet, which capture
-    texture and structure patterns that transfer surprisingly well to SAR.
+  4. UNetDetector       — ★ NEW: Supervised U-Net trained on Sen1Floods11 water
+                          masks.  Generates separate water-probability maps for the
+                          January and July scenes, then returns the positive delta
+                          (July_water - Jan_water) as the melt change map.
 
-Usage example (called by evaluate.py and app.py):
-    from src.models import OtsuDetector, ResNetDetector, MobileNetDetector
+Usage:
+    from src.models import OtsuDetector, UNetDetector
 
-    otsu_mask       = OtsuDetector().detect(before_arr, after_arr)
-    resnet_map      = ResNetDetector().detect(before_arr, after_arr)
-    mobilenet_map   = MobileNetDetector().detect(before_arr, after_arr)
+    otsu_mask  = OtsuDetector().detect(before_arr, after_arr)
+    unet_map   = UNetDetector(checkpoint="checkpoints/unet_best.pth")
+                    .detect(before_arr, after_arr)
 """
 
 import numpy as np
@@ -344,3 +339,136 @@ class MobileNetDetector:
         print(f"[MobileNetDetector] Done.  Pixels > 0.5 threshold: {changed_pct:.1f}%")
 
         return dist_norm.astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# MODEL 4 — U-NET DETECTOR  (Supervised, SAR-Trained — Primary Model)
+# ---------------------------------------------------------------------------
+
+class UNetDetector:
+    """
+    Supervised change detection using a U-Net trained on Sen1Floods11 water masks.
+
+    Why this works for glacier melt
+    --------------------------------
+    Glacier melt converts solid ice → liquid water / slush.  Liquid water
+    absorbs radar and produces *lower* SAR backscatter values than ice.
+    A model trained to segment water in SAR images will therefore flag
+    meltwater pools and wet ice zones correctly.
+
+    Inference strategy
+    ------------------
+    1. Run the U-Net on the January (frozen) SAR image  → prob_jan
+    2. Run the U-Net on the July (melt) SAR image       → prob_jul
+    3. Compute the positive delta: delta = max(prob_jul - prob_jan, 0)
+       Pixels that were dry in January but wet in July = glacier melt.
+    4. Normalise delta to [0, 1] for consistent visualisation.
+
+    Parameters
+    ----------
+    checkpoint : Path to the saved `unet_best.pth` checkpoint file.
+    threshold  : Probability threshold used only for the binary summary log.
+    """
+
+    DB_MIN = -30.0
+    DB_MAX  =  0.0
+
+    def __init__(
+        self,
+        checkpoint: str = "checkpoints/unet_best.pth",
+        threshold: float = 0.5,
+    ):
+        import os
+        import sys
+        from pathlib import Path
+
+        # Local import to avoid circular dependency at module level
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from src.unet_model import build_unet
+
+        self.device    = DEVICE
+        self.threshold = threshold
+        self.checkpoint = checkpoint
+
+        if not os.path.exists(checkpoint):
+            raise FileNotFoundError(
+                f"Checkpoint not found: {checkpoint}\n"
+                "Train the U-Net first:\n"
+                "  python src/train.py --data_dir data/sen1floods11"
+            )
+
+        print(f"[UNetDetector] Loading checkpoint: {checkpoint} …")
+        ckpt  = torch.load(checkpoint, map_location=self.device, weights_only=False)
+        self.model = build_unet(dropout_rate=0.0).to(self.device)
+        self.model.load_state_dict(ckpt["model_state"])
+        self.model.eval()
+        print(
+            f"[UNetDetector] Loaded epoch={ckpt.get('epoch', '?')}  "
+            f"val_iou={ckpt.get('val_iou', '?'):.4f}  "
+            f"device={self.device}"
+        )
+
+    def _preprocess(self, arr: np.ndarray) -> torch.Tensor:
+        """
+        Convert a (H, W) float32 array [0, 1] to a (1, 1, H, W) tensor.
+        If the input is already normalised [0,1] (pre-processed before.tif / after.tif),
+        we use it directly; otherwise apply the dB conversion.
+        """
+        img = arr.astype(np.float32)
+
+        # The GeoTIFFs from data_loader.py are already normalised to [0, 1].
+        # Confirm the range and skip re-normalisation to avoid double-normalisation.
+        if img.max() > 1.05:
+            # Raw linear backscatter path (rare — for direct calls)
+            img = np.where(img <= 0, 1e-10, img)
+            img = 10.0 * np.log10(img)
+            img = np.clip(img, self.DB_MIN, self.DB_MAX)
+            img = (img - self.DB_MIN) / (self.DB_MAX - self.DB_MIN)
+
+        img = np.nan_to_num(img, nan=0.0)
+        tensor = torch.from_numpy(img).unsqueeze(0).unsqueeze(0).float()  # (1, 1, H, W)
+        return tensor.to(self.device)
+
+    @torch.no_grad()
+    def _infer(self, arr: np.ndarray) -> np.ndarray:
+        """Run the U-Net on a single (H, W) image and return a probability map."""
+        tensor = self._preprocess(arr)
+        logits = self.model(tensor)              # (1, 1, H, W)
+        prob   = torch.sigmoid(logits)           # convert logits → probability
+        return prob.squeeze().cpu().numpy()       # (H, W), range [0, 1]
+
+    def detect(self, before: np.ndarray, after: np.ndarray) -> np.ndarray:
+        """
+        Compute the glacier melt change map.
+
+        Parameters
+        ----------
+        before : np.ndarray (H, W), float32 — January (frozen) SAR image, [0, 1]
+        after  : np.ndarray (H, W), float32 — July (melt) SAR image, [0, 1]
+
+        Returns
+        -------
+        delta  : np.ndarray (H, W), float32 — normalised melt change intensity [0, 1]
+                 High values = pixels that were dry in Jan but wet in July.
+        """
+        print("[UNetDetector] Running U-Net on January (before) image …")
+        prob_jan = self._infer(before)
+
+        print("[UNetDetector] Running U-Net on July (after) image …")
+        prob_jul = self._infer(after)
+
+        print("[UNetDetector] Computing melt delta (July_water − Jan_water) …")
+        delta = np.clip(prob_jul - prob_jan, 0.0, 1.0)
+
+        # Normalise so the map always uses the full [0, 1] range for visualisation
+        d_max = delta.max()
+        if d_max > 1e-8:
+            delta = delta / d_max
+
+        changed_pct = 100.0 * (delta > self.threshold).sum() / delta.size
+        print(
+            f"[UNetDetector] Done.  "
+            f"Pixels above threshold ({self.threshold}): {changed_pct:.1f}%"
+        )
+
+        return delta.astype(np.float32)

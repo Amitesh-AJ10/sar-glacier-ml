@@ -1,12 +1,29 @@
+# Core scientific stack
+numpy
+rasterio
+pillow
+scipy
+scikit-image
+matplotlib
+pandas
+
+# Geospatial / STAC
 planetary-computer
 pystac-client
 stackstac
-rasterio
+
+# Deep learning
 torch
 torchvision
-fastapi
-uvicorn
-matplotlib
-scikit-image
-numpy
+segmentation-models-pytorch
 
+# Augmentation
+albumentations
+
+# Web server
+fastapi
+uvicorn[standard]
+python-multipart
+
+# Utilities
+tqdm
