@@ -1,6 +1,6 @@
 # Practical Constraints and Trade-offs
 
-## 1. Time Constraints (5-hour limit)
+## 1. Time Constraints
 - **Trade-off:** I have limited the scope to a specific small region (Gangotri glacier in the Himalayas) and a specific timeframe (Jan vs Jul 2023) rather than building a scalable ingestion pipeline for the whole globe.
 - **Trade-off:** Instead of training a model from scratch which would take too long, I am using a dual approach: a fast, classical baseline (Otsu's thresholding) and an unsupervised deep learning approach using a pre-trained feature extractor (ResNet/MobileNet) to find semantic differences.
 
